@@ -302,7 +302,9 @@ packed-batching attributes rather than replacing those dense operations.
 Qwen hybrid convolution, gated-delta and grouped gated normalization accept
 matching FP16 or FP32 activation/weight tensors. The generated wrapper ABI
 carries the activation dtype explicitly; BF16 and mixed activation types are
-rejected. Recurrent state and gate arithmetic remain FP32. Separate head-256
+rejected. Variable-length gated delta also carries a packed-QKV layout flag:
+packed rows contain Q, K, then V, while the separate layout has independent
+contiguous Q/K/V tensors. Recurrent state and gate arithmetic remain FP32. Separate head-256
 paged attention accepts either activation type but always stores FP16 KV:
 FP32 Q and attention output are not narrowed, and K/V are rounded only when
 written to the cache. Packed head-64 attention remains FP16.
@@ -488,8 +490,22 @@ for decode-only calls. Retained BLAS algorithm workspace is additional and
 must be included in the measured memory ledger.
 
 The context ceiling is 262144 tokens including appended queries; page capacity
-and actual allocation remain separate limits. The legacy FP16-cache packed and
-separate operations retain their 4096-token envelope. The INT8 operation reuses
+and actual allocation remain separate limits. The FP16-cache packed operation
+retains its 4096-token envelope. The separate operation supports up to 32768
+tokens using online softmax over fixed 4096-key tiles on its scalar path. The
+opt-in `HIPDNN_EP_EXPERIMENTAL_PAGED_WMMA=1` path reuses the d256 WMMA prefill
+implementation for a single FP16 request on gfx1151, gathering paged caches
+on-device and compensating for FP16 probability rounding in the value product.
+The independent `HIPDNN_EP_EXPERIMENTAL_PAGED_DECODE_WMMA=1` flag extends this
+core to 1-8 query tokens, splitting the KV tiles across 32 workgroups and using
+the existing log2-domain FP32 partial-softmax reducer. Empty or wholly
+causally masked partitions contribute zero. Scratch is
+`4*tokens*heads*32*258` bytes (6,340,608 bytes for eight queries and 24 heads),
+independent of context length and subject to the existing 256 MiB attention
+scratch limit. Validation precedes append; both the partial kernel and reducer
+honor the device error flag, so invalid metadata cannot mutate outputs.
+Unsupported devices, alignment and geometries retain the scalar path; invalid
+explicit layout names fail before append. The INT8 operation reuses
 the ordinary Matmul per-session descriptor/algo table, with exact QK and PV
 geometries and strides. A runtime error is recorded in the session flag, not
 returned only to generated code that would discard it.

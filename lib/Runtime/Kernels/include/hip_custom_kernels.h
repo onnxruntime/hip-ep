@@ -73,20 +73,27 @@ HIP_KERNEL_API int hip_varlen_gated_delta_net(
     const int32_t *cumulative, const float *decay, const float *beta,
     const float *past, const float *a_log, const float *dt_bias,
     void *output, float *present, int64_t tokens, int64_t batch,
-    int64_t key_heads, int64_t value_heads, float scale, void *error_flag, int64_t input_dtype);
+    int64_t key_heads, int64_t value_heads, int64_t packed_qkv, float scale,
+    void *error_flag, int64_t input_dtype);
 HIP_KERNEL_API int hip_varlen_causal_conv_updates(
     void *stream, const void *input, const void *weight,
     const int32_t *cumulative, const void *bias, const void *past,
     const int32_t *capture_count, void *output, void *present, void *updates,
     int64_t tokens, int64_t batch, int64_t channels, int64_t capacity,
     void *error_flag, int64_t input_dtype);
+HIP_KERNEL_API int hip_gated_delta_net_state_replay(
+    void *stream, const float *source, const float *capsule,
+    const float *destination, float *output,
+    const int64_t *metadata, int64_t source_count, int64_t capsule_count,
+    int64_t output_count, void *error_flag);
 HIP_KERNEL_API int hip_varlen_gated_delta_net_updates(
     void *stream, const void *query, const void *key, const void *value,
     const int32_t *cumulative, const float *decay, const float *beta,
     const float *past, const float *a_log, const float *dt_bias,
     const int32_t *capture_count, const int32_t *active,
     void *output, float *present, float *updates, int64_t tokens, int64_t batch,
-    int64_t key_heads, int64_t value_heads, int64_t capacity, float scale,
+    int64_t key_heads, int64_t value_heads, int64_t packed_qkv,
+    int64_t capacity, float scale,
     void *error_flag, int64_t input_dtype);
 HIP_KERNEL_API int hip_hybrid_gated_rms_norm(
     void *stream, const void *input, const void *weight, const void *gate,
@@ -96,13 +103,14 @@ HIP_KERNEL_API int hip_packed_mrotary_embedding_fp32(
     void *stream, const float *input, const int64_t *positions,
     const float *cos_cache, const float *sin_cache, float *output,
     int64_t tokens, int64_t cache_length, int64_t heads, void *error_flag);
+enum { HIP_PAGED_DECODE_SPLITS = 32, HIP_PAGED_DECODE_PARTIAL_WIDTH = 258 };
 HIP_KERNEL_API int hip_paged_attention_separate(
     void *stream, const void *query, const void *key, const void *value,
     void *key_cache, void *value_cache, const int32_t *cumulative,
     const int32_t *past_lengths, const int32_t *table, void *output,
     int64_t tokens, int64_t batch, int64_t table_columns, int64_t blocks,
     int64_t page_size, int64_t heads, int64_t kv_heads, float scale,
-    void *error_flag, int64_t input_dtype);
+    void *error_flag, int64_t input_dtype, void *decode_scratch);
 
 HIP_KERNEL_API int hip_paged_int8_append(
     void *stream, const float *key, const float *value, int8_t *key_cache,

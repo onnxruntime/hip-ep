@@ -4125,6 +4125,7 @@ def Hip_VarlenGatedDeltaNetOp : Hip_DpsOp_AutoReify<"varlen_gated_delta_net"> {
     Hip_TensorOrMemRef:$present_state,
     I64Attr:$key_heads,
     I64Attr:$value_heads,
+    DefaultValuedAttr<I64Attr, "0">:$packed_qkv,
     F32Attr:$scale
   );
 }
@@ -4166,8 +4167,21 @@ def Hip_VarlenGatedDeltaNetUpdatesOp : Hip_DpsOp_AutoReify<"varlen_gated_delta_n
     Hip_TensorOrMemRef:$state_updates,
     I64Attr:$key_heads,
     I64Attr:$value_heads,
+    DefaultValuedAttr<I64Attr, "0">:$packed_qkv,
     I64Attr:$state_update_capacity,
     F32Attr:$scale
+  );
+}
+
+def Hip_GatedDeltaNetStateReplayOp : Hip_DpsOp_AutoReify<"gated_delta_net_state_replay"> {
+  let summary = "Replay a retained compact Qwen state-update prefix";
+  let arguments = (ins
+    Hip_ContextType:$ctx,
+    Hip_TensorOrMemRef:$source_state,
+    Hip_TensorOrMemRef:$capsule,
+    Hip_TensorOrMemRef:$destination_state,
+    Hip_TensorOrMemRef:$metadata,
+    Hip_TensorOrMemRef:$output
   );
 }
 

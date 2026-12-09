@@ -525,7 +525,7 @@ int wrap_varlen_gated_delta_net(RuntimeState *state, void *, void *, void *,
                                 void *, void *, void *, void *, void *, void *,
                                 void *, void *, int64_t, int64_t, int64_t,
                                 int64_t, int64_t, int64_t, int64_t, int64_t,
-                                int64_t, int64_t, int64_t, float, int64_t) {
+                                int64_t, int64_t, int64_t, int64_t, float, int64_t) {
   return RejectQwenHybrid(state);
 }
 
@@ -543,11 +543,17 @@ int wrap_varlen_causal_conv_updates(RuntimeState *state, void *, void *, void *,
   return RejectQwenHybrid(state);
 }
 
+int wrap_gated_delta_net_state_replay(
+    RuntimeState *state, void *, void *, void *, void *, void *,
+    int64_t, int64_t, int64_t, int64_t) {
+  return RejectQwenHybrid(state);
+}
+
 int wrap_varlen_gated_delta_net_updates(
     RuntimeState *state, void *, void *, void *, void *, void *, void *, void *,
     void *, void *, void *, void *, void *, void *, void *, int64_t, int64_t,
     int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
-    int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, float, int64_t) {
+    int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, float, int64_t) {
   return RejectQwenHybrid(state);
 }
 

@@ -1562,7 +1562,8 @@ int wrap_varlen_gated_delta_net(
     void *output, void *present, int64_t tokens, int64_t key_tokens,
     int64_t value_tokens, int64_t decay_tokens, int64_t beta_tokens,
     int64_t cumulative_count, int64_t batch, int64_t present_batch,
-    int64_t output_tokens, int64_t key_heads, int64_t value_heads, float scale,
+    int64_t output_tokens, int64_t key_heads, int64_t value_heads,
+    int64_t packed_qkv, float scale,
     int64_t input_dtype);
 int wrap_varlen_causal_conv_updates(
     RuntimeState *state, void *input, void *weight, void *cumulative,
@@ -1572,6 +1573,10 @@ int wrap_varlen_causal_conv_updates(
     int64_t channels, int64_t capture_batch, int64_t update_batch,
     int64_t update_capacity, int64_t update_channels, int64_t capacity,
     int64_t input_dtype);
+int wrap_gated_delta_net_state_replay(
+    RuntimeState *state, void *source, void *capsule, void *destination,
+    void *metadata, void *output, int64_t source_count, int64_t capsule_count,
+    int64_t destination_count, int64_t output_count);
 int wrap_varlen_gated_delta_net_updates(
     RuntimeState *state, void *query, void *key, void *value, void *cumulative,
     void *decay, void *beta, void *past, void *a_log, void *dt_bias,
@@ -1580,7 +1585,7 @@ int wrap_varlen_gated_delta_net_updates(
     int64_t decay_tokens, int64_t beta_tokens, int64_t cumulative_count,
     int64_t batch, int64_t present_batch, int64_t output_tokens,
     int64_t capture_batch, int64_t active_count, int64_t update_batch,
-    int64_t update_width, int64_t key_heads, int64_t value_heads,
+    int64_t update_width, int64_t key_heads, int64_t value_heads, int64_t packed_qkv,
     int64_t capacity, float scale, int64_t input_dtype);
 int wrap_hybrid_gated_rms_norm(RuntimeState *state, void *input, void *weight,
                                void *gate, void *output, int64_t rows,

@@ -12,12 +12,22 @@
 #include <algorithm>
 #include <climits>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <type_traits>
+
+extern "C" int hip_paged_attention_wmma(
+    void *stream, const void *query, const void *key_cache,
+    const void *value_cache, const int32_t *past, const int32_t *table,
+    void *output, int tokens, int heads, int kv_heads, int page_size,
+    float scale, const int *error, int heads_per_block, float *decode_scratch);
 
 namespace {
 
 constexpr int kHeadSize = 64;
 constexpr int kMaximumContext = 4096;
+constexpr int kMaximumSeparateContext = 32768;
 constexpr int kThreads = 128;
 
 template <int MaximumContext = kMaximumContext>
@@ -359,6 +369,179 @@ __global__ void AttendBf16(
       __hip_bfloat16(accumulator / sum);
 }
 
+// Matrix-core form of AttendBf16 for batch 1: same window/non-causal bounds.
+// One workgroup owns 16 queries and the Group query heads that share a KV
+// head; each wave computes one head. Scores are S^T = K * Q^T, so each lane
+// owns one query (lane % 16) and keys 2e + lane / 16 of a 16-key subtile.
+// Probabilities feed PV as a BF16 hi/lo pair to keep near-FP32 precision.
+namespace bf16_wmma {
+using V16 = short __attribute__((ext_vector_type(16)));
+using F8 = float __attribute__((ext_vector_type(8)));
+constexpr int kKeys = 32;
+constexpr int kKeyStride = 128 + 16;
+constexpr int kValueStride = kKeys + 16;
+
+__device__ __forceinline__ F8 Mma(V16 a, V16 b, F8 c) {
+#if defined(__GFX11__)
+  return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
+#else
+  (void)a;
+  (void)b;
+  __builtin_trap();
+  return c;
+#endif
+}
+
+__device__ __forceinline__ short ToBf16Bits(float value) {
+  return static_cast<short>(__bfloat16_as_ushort(__float2bfloat16(value)));
+}
+
+__device__ __forceinline__ float FromBf16Bits(short bits) {
+  return __uint_as_float(static_cast<uint32_t>(static_cast<uint16_t>(bits)) << 16);
+}
+} // namespace bf16_wmma
+
+template <int Group>
+__global__ __launch_bounds__(32 * Group) void AttendBf16Wmma(
+    const __hip_bfloat16 *query, const __hip_bfloat16 *key_cache,
+    const __hip_bfloat16 *value_cache, const int32_t *past,
+    const int32_t *table, __hip_bfloat16 *output, int tokens, int page_size,
+    int heads, int kv_heads, int window, float scale, const int *error) {
+  using namespace bf16_wmma;
+  if (*error)
+    return;
+  __shared__ __align__(32) short keys[kKeys * kKeyStride];
+  __shared__ __align__(32) short values[128 * kValueStride];
+  const int thread = threadIdx.x;
+  const int wave = thread / 32;
+  const int lane = thread % 16;
+  const int half = (thread % 32) / 16;
+  const int kv_head = blockIdx.y;
+  const int head = kv_head * Group + wave;
+  const int q0 = blockIdx.x * 16;
+  const int query_index = q0 + lane;
+  const bool query_valid = query_index < tokens;
+  const int prefix = past[0];
+  const int end = prefix + tokens;
+  const int position = prefix + query_index;
+  const int query_first = max(0, position - (window - 1));
+  const int tile_first = max(0, prefix + q0 - (window - 1));
+
+  V16 q[8];
+  F8 out[8];
+  const auto *query_bits = reinterpret_cast<const short *>(query);
+#pragma unroll
+  for (int t = 0; t < 8; ++t) {
+    out[t] = F8{};
+    q[t] = V16{};
+    if (query_valid)
+      q[t] = *reinterpret_cast<const V16 *>(
+          query_bits + (static_cast<int64_t>(query_index) * heads + head) * 128 + t * 16);
+  }
+
+  const auto *key_bits = reinterpret_cast<const uint4 *>(key_cache);
+  const auto *value_bits = reinterpret_cast<const uint4 *>(value_cache);
+  float maximum = -INFINITY;
+  float sum = 0;
+  for (int k0 = tile_first; k0 < end; k0 += kKeys) {
+    for (int chunk = thread; chunk < kKeys * 16; chunk += 32 * Group) {
+      const int row = chunk / 16;
+      const int column = chunk % 16;
+      const int position_k = k0 + row;
+      uint4 key_chunk = {0, 0, 0, 0};
+      uint4 value_chunk = {0, 0, 0, 0};
+      if (position_k < end) {
+        const int physical = table[position_k / page_size];
+        const int64_t slot =
+            ((static_cast<int64_t>(physical) * page_size + position_k % page_size) *
+                 kv_heads + kv_head) * 16 + column;
+        key_chunk = key_bits[slot];
+        value_chunk = value_bits[slot];
+      }
+      *reinterpret_cast<uint4 *>(&keys[row * kKeyStride + column * 8]) = key_chunk;
+      const auto *value_shorts = reinterpret_cast<const short *>(&value_chunk);
+#pragma unroll
+      for (int j = 0; j < 8; ++j)
+        values[(column * 8 + j) * kValueStride + row] = value_shorts[j];
+    }
+    __syncthreads();
+
+    F8 scores[2];
+#pragma unroll
+    for (int sub = 0; sub < 2; ++sub) {
+      scores[sub] = F8{};
+#pragma unroll
+      for (int t = 0; t < 8; ++t) {
+        const V16 key_fragment = *reinterpret_cast<const V16 *>(
+            &keys[(sub * 16 + lane) * kKeyStride + t * 16]);
+        scores[sub] = Mma(key_fragment, q[t], scores[sub]);
+      }
+    }
+    float tile_maximum = -INFINITY;
+#pragma unroll
+    for (int sub = 0; sub < 2; ++sub) {
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        const int position_k = k0 + sub * 16 + 2 * e + half;
+        float score = scores[sub][e] * scale;
+        if (!query_valid || position_k >= end || position_k < query_first)
+          score = -INFINITY;
+        scores[sub][e] = score;
+        tile_maximum = fmaxf(tile_maximum, score);
+      }
+    }
+    tile_maximum = fmaxf(tile_maximum, __shfl_xor(tile_maximum, 16, 32));
+    const float next_maximum = fmaxf(maximum, tile_maximum);
+    // Branch-free so every lane reaches the WMMAs and shuffles; a query whose
+    // keys are all masked so far keeps zero probabilities.
+    const float reference = next_maximum == -INFINITY ? 0.0f : next_maximum;
+    {
+      const float correction =
+          maximum == -INFINITY ? 0.0f : expf(maximum - reference);
+      sum *= correction;
+#pragma unroll
+      for (int t = 0; t < 8; ++t)
+        out[t] *= correction;
+#pragma unroll
+      for (int sub = 0; sub < 2; ++sub) {
+        V16 high;
+        V16 low;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+          const float probability = expf(scores[sub][e] - reference);
+          sum += probability;
+          const short mine_high = ToBf16Bits(probability);
+          const short mine_low = ToBf16Bits(probability - FromBf16Bits(mine_high));
+          const short other_high = static_cast<short>(__shfl_xor(static_cast<int>(mine_high), 16, 32));
+          const short other_low = static_cast<short>(__shfl_xor(static_cast<int>(mine_low), 16, 32));
+          high[2 * e + half] = mine_high;
+          high[2 * e + 1 - half] = other_high;
+          low[2 * e + half] = mine_low;
+          low[2 * e + 1 - half] = other_low;
+        }
+#pragma unroll
+        for (int t = 0; t < 8; ++t) {
+          const V16 value_fragment = *reinterpret_cast<const V16 *>(
+              &values[(t * 16 + lane) * kValueStride + sub * 16]);
+          out[t] = Mma(value_fragment, high, out[t]);
+          out[t] = Mma(value_fragment, low, out[t]);
+        }
+      }
+      maximum = next_maximum;
+    }
+    __syncthreads();
+  }
+  sum += __shfl_xor(sum, 16, 32);
+  if (!query_valid)
+    return;
+  auto *output_row = output + (static_cast<int64_t>(query_index) * heads + head) * 128;
+#pragma unroll
+  for (int t = 0; t < 8; ++t)
+#pragma unroll
+    for (int e = 0; e < 8; ++e)
+      output_row[t * 16 + 2 * e + half] = __float2bfloat16(out[t][e] / sum);
+}
+
 __global__ void AppendInt8(
     const float *key, const float *value, int8_t *key_cache,
     int8_t *value_cache, const int32_t *cumulative, const int32_t *past,
@@ -623,49 +806,87 @@ __global__ void Attend(
   __syncthreads();
 
   float maximum = -INFINITY;
-  for (int key = thread; key < length; key += kThreads) {
-    const int physical = table[static_cast<int64_t>(request) * columns + key / page_size];
-    const int64_t slot = (static_cast<int64_t>(physical) * page_size + key % page_size) * kv_heads + kv_head;
-    float dot = 0;
-    for (int dimension = 0; dimension < HeadSize; ++dimension)
-      dot += q[dimension] * __half2float(key_cache[slot * HeadSize + dimension]);
-    scores[key] = dot * scale;
-    maximum = fmaxf(maximum, scores[key]);
-  }
-  reduction[thread] = maximum;
-  __syncthreads();
-  for (int width = kThreads / 2; width > 0; width /= 2) {
-    if (thread < width)
-      reduction[thread] = fmaxf(reduction[thread], reduction[thread + width]);
-    __syncthreads();
-  }
-  maximum = reduction[0];
-  __syncthreads();
   float sum = 0;
-  for (int key = thread; key < length; key += kThreads) {
-    scores[key] = expf(scores[key] - maximum);
-    sum += scores[key];
-  }
-  reduction[thread] = sum;
-  __syncthreads();
-  for (int width = kThreads / 2; width > 0; width /= 2) {
-    if (thread < width)
-      reduction[thread] += reduction[thread + width];
+  float accumulated[(HeadSize + kThreads - 1) / kThreads] = {};
+  for (int begin = 0; begin < length; begin += kMaximumContext) {
+    const int count = min(kMaximumContext, length - begin);
+    float tile_maximum = -INFINITY;
+    for (int key = thread; key < count; key += kThreads) {
+      const int position = begin + key;
+      const int physical = table[static_cast<int64_t>(request) * columns + position / page_size];
+      const int64_t slot = (static_cast<int64_t>(physical) * page_size + position % page_size) * kv_heads + kv_head;
+      float dot = 0;
+      for (int dimension = 0; dimension < HeadSize; ++dimension)
+        dot += q[dimension] * __half2float(key_cache[slot * HeadSize + dimension]);
+      scores[key] = dot * scale;
+      tile_maximum = fmaxf(tile_maximum, scores[key]);
+    }
+    reduction[thread] = tile_maximum;
+    __syncthreads();
+    for (int width = kThreads / 2; width > 0; width /= 2) {
+      if (thread < width)
+        reduction[thread] = fmaxf(reduction[thread], reduction[thread + width]);
+      __syncthreads();
+    }
+    const float next_maximum = fmaxf(maximum, reduction[0]);
+    const float correction = expf(maximum - next_maximum);
+    __syncthreads();
+    float tile_sum = 0;
+    for (int key = thread; key < count; key += kThreads) {
+      scores[key] = expf(scores[key] - next_maximum);
+      tile_sum += scores[key];
+    }
+    reduction[thread] = tile_sum;
+    __syncthreads();
+    for (int width = kThreads / 2; width > 0; width /= 2) {
+      if (thread < width)
+        reduction[thread] += reduction[thread + width];
+      __syncthreads();
+    }
+    sum = sum * correction + reduction[0];
+    for (int d = thread; d < HeadSize; d += kThreads) {
+      float value = 0;
+      for (int key = 0; key < count; ++key) {
+        const int position = begin + key;
+        const int physical = table[static_cast<int64_t>(request) * columns + position / page_size];
+        const int64_t slot = (static_cast<int64_t>(physical) * page_size + position % page_size) * kv_heads + kv_head;
+        value += scores[key] * __half2float(value_cache[slot * HeadSize + d]);
+      }
+      accumulated[d / kThreads] = accumulated[d / kThreads] * correction + value;
+    }
+    maximum = next_maximum;
     __syncthreads();
   }
-  for (int d = thread; d < HeadSize; d += kThreads) {
-    float value = 0;
-    for (int key = 0; key < length; ++key) {
-      const int physical = table[static_cast<int64_t>(request) * columns + key / page_size];
-      const int64_t slot = (static_cast<int64_t>(physical) * page_size + key % page_size) * kv_heads + kv_head;
-      value += scores[key] * __half2float(value_cache[slot * HeadSize + d]);
-    }
+  for (int d = thread; d < HeadSize; d += kThreads)
     output[(static_cast<int64_t>(token) * heads + head) * HeadSize + d] =
-        static_cast<T>(value / reduction[0]);
-  }
+        static_cast<T>(accumulated[d / kThreads] / sum);
 }
 
 } // namespace
+
+// Opt-in matrix-core drafter attention: HIPDNN_EP_EXPERIMENTAL_PAGED_BF16_WMMA=1
+// on gfx11 devices (BF16 WMMA, wave32).
+static bool Bf16WmmaEnabled() {
+  static const bool requested = [] {
+    const char *flag = std::getenv("HIPDNN_EP_EXPERIMENTAL_PAGED_BF16_WMMA");
+    return flag && std::strcmp(flag, "1") == 0;
+  }();
+  if (!requested)
+    return false;
+  static thread_local int cached_device = -1;
+  static thread_local bool supported = false;
+  int device = 0;
+  if (hipGetDevice(&device) != hipSuccess)
+    return false;
+  if (device != cached_device) {
+    hipDeviceProp_t properties;
+    if (hipGetDeviceProperties(&properties, device) != hipSuccess)
+      return false;
+    supported = std::strncmp(properties.gcnArchName, "gfx11", 5) == 0;
+    cached_device = device;
+  }
+  return supported;
+}
 
 extern "C" HIP_KERNEL_API int hip_paged_attention_bf16_strided(
     void *stream, const void *query, const void *key, const void *value,
@@ -715,6 +936,31 @@ extern "C" HIP_KERNEL_API int hip_paged_attention_bf16_strided(
   status = hipGetLastError();
   if (status != hipSuccess)
     return hipdnn_device_execution_status(status);
+  const int group = heads / kv_heads;
+  if (batch == 1 && tokens > 1 && Bf16WmmaEnabled() &&
+      ((reinterpret_cast<uintptr_t>(key_cache) |
+        reinterpret_cast<uintptr_t>(value_cache) |
+        reinterpret_cast<uintptr_t>(query_scratch)) & 31) == 0 &&
+      (group == 1 || group == 2 || group == 4 || group == 8)) {
+    const dim3 grid((tokens + 15) / 16, kv_heads);
+    const float attention_scale = scale == 0 ? 0.08838834765f : scale;
+#define LAUNCH_BF16_WMMA(G)                                                     \
+  hipLaunchKernelGGL(                                                           \
+      AttendBf16Wmma<G>, grid, dim3(32 * G), 0, hip_stream,                     \
+      static_cast<const __hip_bfloat16 *>(query_scratch),                       \
+      static_cast<const __hip_bfloat16 *>(key_cache),                           \
+      static_cast<const __hip_bfloat16 *>(value_cache), past_lengths, table,    \
+      static_cast<__hip_bfloat16 *>(output), tokens, page_size, heads,          \
+      kv_heads, window, attention_scale, error)
+    switch (group) {
+    case 1: LAUNCH_BF16_WMMA(1); break;
+    case 2: LAUNCH_BF16_WMMA(2); break;
+    case 4: LAUNCH_BF16_WMMA(4); break;
+    default: LAUNCH_BF16_WMMA(8); break;
+    }
+#undef LAUNCH_BF16_WMMA
+    return hipdnn_device_execution_status(hipGetLastError());
+  }
   hipLaunchKernelGGL(
       AttendBf16, dim3(tokens, heads), dim3(128), 0, hip_stream,
       static_cast<const __hip_bfloat16 *>(query_scratch),
@@ -805,7 +1051,7 @@ extern "C" HIP_KERNEL_API int hip_paged_attention_separate(
     const int32_t *past_lengths, const int32_t *table, void *output,
     int64_t tokens, int64_t batch, int64_t table_columns, int64_t blocks,
     int64_t page_size, int64_t heads, int64_t kv_heads, float scale,
-    void *error_flag, int64_t input_dtype) {
+    void *error_flag, int64_t input_dtype, void *decode_scratch) {
   if (!stream || !query || !key || !value || !key_cache || !value_cache ||
       !cumulative || !past_lengths || !table || !output || !error_flag ||
       tokens <= 0 || tokens > INT_MAX || batch <= 0 || batch > tokens ||
@@ -818,17 +1064,40 @@ extern "C" HIP_KERNEL_API int hip_paged_attention_separate(
       !std::isfinite(scale) || scale < 0 ||
       (input_dtype != HIP_DTYPE_FLOAT16 && input_dtype != HIP_DTYPE_FLOAT32))
     return hipErrorInvalidValue;
+  const char *wmma = std::getenv("HIPDNN_EP_EXPERIMENTAL_PAGED_WMMA");
+  const bool try_prefill = wmma && std::strcmp(wmma, "1") == 0 &&
+      input_dtype == HIP_DTYPE_FLOAT16 && batch == 1 && tokens >= 16 &&
+      tokens <= kMaximumSeparateContext;
+  const char *decode_wmma = std::getenv("HIPDNN_EP_EXPERIMENTAL_PAGED_DECODE_WMMA");
+  const bool try_decode = decode_wmma && std::strcmp(decode_wmma, "1") == 0 &&
+      input_dtype == HIP_DTYPE_FLOAT16 && batch == 1 && tokens <= 8;
+  if (try_decode && !decode_scratch)
+    return hipErrorInvalidValue;
+  const bool try_wmma = try_prefill || try_decode;
+  int heads_per_block = 1;
+  if (try_wmma) {
+    const char *layout = std::getenv("HIPDNN_EP_PAGED_WMMA_LAYOUT");
+    if (layout && std::strcmp(layout, "16x2") == 0)
+      heads_per_block = 2;
+    else if (layout && std::strcmp(layout, "16x1") != 0) {
+      std::fprintf(stderr, "Unsupported HIPDNN_EP_PAGED_WMMA_LAYOUT: %s\n", layout);
+      return hipErrorInvalidValue;
+    }
+  }
   auto hip_stream = static_cast<hipStream_t>(stream);
   auto error = static_cast<int *>(error_flag);
   (void)hipGetLastError();
-  hipLaunchKernelGGL((Validate<>), dim3(batch), dim3(kThreads), 0, hip_stream,
+  hipLaunchKernelGGL((Validate<kMaximumSeparateContext>), dim3(batch), dim3(kThreads), 0, hip_stream,
                      cumulative, past_lengths, table, static_cast<int>(tokens),
                      static_cast<int>(batch), static_cast<int>(table_columns),
                      static_cast<int>(blocks), static_cast<int>(page_size),
-                     kMaximumContext, error);
+                     kMaximumSeparateContext, error);
   auto status = hipGetLastError();
-  if (status != hipSuccess)
+  if (status != hipSuccess) {
+    std::fprintf(stderr, "HIP separate PagedAttention validation launch: %s\n",
+                 hipGetErrorString(status));
     return hipdnn_device_execution_status(status);
+  }
   const auto launch = [&](auto *type) {
     using T = std::remove_pointer_t<decltype(type)>;
     hipLaunchKernelGGL(
@@ -840,8 +1109,27 @@ extern "C" HIP_KERNEL_API int hip_paged_attention_separate(
       static_cast<int>(table_columns), static_cast<int>(page_size),
       static_cast<int>(heads), static_cast<int>(kv_heads), error);
     auto launch_status = hipGetLastError();
-    if (launch_status != hipSuccess)
+    if (launch_status != hipSuccess) {
+      std::fprintf(stderr, "HIP separate PagedAttention append launch: %s\n",
+                   hipGetErrorString(launch_status));
       return hipdnn_device_execution_status(launch_status);
+    }
+    if constexpr (std::is_same<T, __half>::value) {
+      if (try_wmma) {
+        const auto wmma_status = static_cast<hipError_t>(hip_paged_attention_wmma(
+            hip_stream, query, key_cache, value_cache, past_lengths, table,
+            output, static_cast<int>(tokens), static_cast<int>(heads),
+            static_cast<int>(kv_heads), static_cast<int>(page_size),
+            scale == 0 ? 0.0625f : scale, error, heads_per_block,
+            try_decode ? static_cast<float *>(decode_scratch) : nullptr));
+        if (wmma_status != hipErrorNotSupported) {
+          if (wmma_status != hipSuccess)
+            std::fprintf(stderr, "HIP separate PagedAttention WMMA launch: %s\n",
+                         hipGetErrorString(wmma_status));
+          return hipdnn_device_execution_status(wmma_status);
+        }
+      }
+    }
     hipLaunchKernelGGL(
       (Attend<256, true, T>), dim3(tokens, heads), dim3(kThreads), 0, hip_stream,
       static_cast<const T *>(query), static_cast<const __half *>(key_cache),
@@ -850,7 +1138,11 @@ extern "C" HIP_KERNEL_API int hip_paged_attention_separate(
       static_cast<int>(table_columns), static_cast<int>(page_size),
       static_cast<int>(heads), static_cast<int>(kv_heads),
       scale == 0 ? 0.0625f : scale, error);
-    return hipdnn_device_execution_status(hipGetLastError());
+    launch_status = hipGetLastError();
+    if (launch_status != hipSuccess)
+      std::fprintf(stderr, "HIP separate PagedAttention attention launch: %s\n",
+                   hipGetErrorString(launch_status));
+    return hipdnn_device_execution_status(launch_status);
   };
   if (input_dtype == HIP_DTYPE_FLOAT32)
     return launch(static_cast<float *>(nullptr));
